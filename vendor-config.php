@@ -90,6 +90,9 @@ class Vendor {
 
 }
 
+// WP-CLI includes plugin files from inside a function, so declare it global explicitly;
+// otherwise get_vendor_list() sees null there.
+global $cc_vendors;
 $cc_vendors = [
    new Vendor([
         'title' => 'Alipay',
@@ -194,10 +197,15 @@ $cc_vendors = [
 
 function get_country_state_name($country, $state) {
     $countries_obj = new WC_Countries();
-    $country_states_array = $countries_obj->get_states();
-    $state_name = $country_states_array[$country][$state];
+    $country_states = $countries_obj->get_states($country);
+    // WooCommerce has no state list for some countries (GB, SG...) or the buyer typed the state:
+    // send what the buyer entered instead of dropping it.
+    if (!is_array($country_states) || !isset($country_states[$state])) {
+        return $state;
+    }
+    $state_name = $country_states[$state];
     $len_index = strpos($state_name, ' / ');
-    if (isset($state_name) && $len_index !== false) {
+    if ($len_index !== false) {
         return substr($state_name, 0, $len_index);
     } else {
         return $state_name;
@@ -208,10 +216,9 @@ function process_billing_address($params, $order) {
     $goods = [];
     $data = [];
 
-    $order_data = $order -> data;
     $factor = get_currency_unit_conversion_factor($order->get_currency());
 
-    $_billing = $order_data['billing'];
+    $_billing = $order->get_address('billing');
     if (isset($_billing)) {
         $_billing_country = $order->get_billing_country();
         $_billing_state = get_country_state_name($_billing_country, $order->get_billing_state());
@@ -259,7 +266,7 @@ function process_billing_address($params, $order) {
                 'name'                  => $name,
                 'quantity'              => $quantity,
                 'product_type'          => $product_type,
-                'unit_amount'           => floor($unit_amount),
+                'unit_amount'           => round($unit_amount),
                 'total_discount_amount' => round($total_discount_amount),
             ];
             
@@ -272,13 +279,16 @@ function process_billing_address($params, $order) {
     if (isset($order_fees)) {
         foreach ($order_fees as $fee) { // [WC_Order_Item_Fee]
             $total_tax_amount = round($fee -> get_total_tax() * $factor);
+            // get_total(): WooCommerce may cap a negative fee so the order stays >= 0; get_amount() is the uncapped input.
+            // A negative fee is a discount, and the gateway rejects a negative unit_amount, so send it as a discount on a zero-priced line.
+            $fee_total = round($fee -> get_total() * $factor);
             $data_item = [
                 'sku'                   => '',
                 'name'                  => $fee -> get_name(),
                 'quantity'              => 1,
                 'product_type'          => 'physical',
-                'unit_amount'           => round($fee -> get_amount() * $factor),
-                'total_discount_amount' => 0,
+                'unit_amount'           => max(0, $fee_total),
+                'total_discount_amount' => max(0, -$fee_total),
             ];
             
             $sum_total_tax_amount += $total_tax_amount;
@@ -293,7 +303,7 @@ function process_billing_address($params, $order) {
     // when there is an item that is not virtual, there is a shipping address
     if (has_physical_goods($order)) {
         $shipping = [];
-        $_shipping = $order_data['shipping'];
+        $_shipping = $order->get_address('shipping');
         if (isset($_shipping)) {
             $_shipping_country = $order->get_shipping_country();
             $_shipping_state = get_country_state_name($_shipping_country, $order->get_shipping_state());
@@ -307,7 +317,7 @@ function process_billing_address($params, $order) {
                 'country'       => $_shipping_country,
                 'city'          => $order->get_shipping_city(),
                 'state'         => $_shipping_state,
-                'amount'        => floor($_shipping_amount),
+                'amount'        => round($_shipping_amount),
                 'street'        => $order->get_shipping_address_1(),
                 'street2'       => $order->get_shipping_address_2(),
                 'zip'           => $order->get_shipping_postcode(),
@@ -323,8 +333,10 @@ function process_billing_address($params, $order) {
         }
     }
 
+    // A taxable negative fee bigger than the items gives the order a negative tax total, which the gateway rejects;
+    // send 0 and verify_and_smooth_amount() moves the difference into the discount.
     $goods['tax'] = [
-        'total' => round($sum_total_tax_amount)
+        'total' => max(0, round($sum_total_tax_amount))
     ];
 
     $goods = verify_and_smooth_amount($order, $goods, $factor);
@@ -348,7 +360,8 @@ function verify_and_smooth_amount($order, $goods, $factor) {
 
 
     $order_total = round($order->get_total() * $factor);
-    $order_total_tax = round($order->get_total_tax() * $factor);
+    // The gateway checks the goods against goods.tax.total, so reconcile against the same number.
+    $order_total_tax = isset($goods['tax']['total']) ? $goods['tax']['total'] : 0;
     $shipping_amount = isset($goods['shipping']['amount']) ? $goods['shipping']['amount'] : 0;
 
     $total_unit_amount = 0;
@@ -363,25 +376,22 @@ function verify_and_smooth_amount($order, $goods, $factor) {
     $_diff = $total_goods - $order_total;
 
     if (abs($_diff) > 0) {
-        // add adjustment goods item
-
-        // if existing goods discount, add to adjustment , else add a new adjustment item
+        // $_diff > 0: the goods add up to more than the order, so discount the difference;
+        // $_diff < 0: they add up to less, so reduce an existing discount or add the difference as an item.
         foreach ($goods['data'] as $k => $item) {
             if (isset($item['total_discount_amount']) && $item['total_discount_amount'] > abs($_diff)) {
-                // add adjustment to existing item
-                $goods['data'][$k]['total_discount_amount'] += ($_diff > 0 ? $_diff : -$_diff);
+                $goods['data'][$k]['total_discount_amount'] += $_diff;
                 return $goods;
             }
         }
 
-        // no existing discount item, add a new adjustment item
         $goods['data'][] = [
             'sku' => '',
             'name' => 'Adjustment',
             'quantity' => 1,
             'product_type' => 'physical',
-            'unit_amount' => 1,
-            'total_discount_amount' => (($_diff > 0 ? $_diff : -$_diff) + 1),
+            'unit_amount' => $_diff > 0 ? 1 : -$_diff,
+            'total_discount_amount' => $_diff > 0 ? $_diff + 1 : 0,
         ];
     }
 
@@ -435,9 +445,9 @@ function get_selected_vendor_list($settings) {
      $all_list = get_vendor_list();
     foreach ( $all_list as $key => $value) {
         $method = $value -> method;
-        $currency = get_option('woocommerce_currency');
+        $currency = get_payment_currency();
 
-        if (strcmp($settings[$method],'yes')==0 && in_array($currency, $value -> currency)) {
+        if (isset($settings[$method]) && $settings[$method] === 'yes' && in_array($currency, $value -> currency)) {
             array_push($selected, $value);
         }
 
@@ -484,6 +494,20 @@ function get_currency_unit_conversion_factor($currency) {
         return 1;
     }
     return 100;
+}
+
+/**
+ * The currency the shopper pays in: the order's on the pay-for-order page (an order created in admin can be
+ * in another currency), otherwise the cart's (multi-currency plugins filter get_woocommerce_currency()).
+ */
+function get_payment_currency() {
+    if (function_exists('is_wc_endpoint_url') && is_wc_endpoint_url('order-pay')) {
+        $order = wc_get_order(absint(get_query_var('order-pay')));
+        if ($order) {
+            return $order->get_currency();
+        }
+    }
+    return get_woocommerce_currency();
 }
 
 function has_support_currency($currency) {

@@ -3,7 +3,7 @@
  * Plugin Name: CitconPay Gateway for WooCommerce
  * Plugin Name:
  * Description: Allows you to use AliPay, WechatPay and UnionPay through CitconPay Gateway
- * Version: 1.6.0
+ * Version: 1.6.1
  * Author: citcon
  * Author URI: http://www.citcon.com
  *
@@ -16,7 +16,7 @@
 add_action('before_woocommerce_init', 'rudr_cart_checkout_blocks_compatibility' );
 add_action('plugins_loaded', 'init_woocommerce_citconpay', 0);
 
-define("WC_GATEWAY_CITCON_VERSION", "1.6.0");
+define("WC_GATEWAY_CITCON_VERSION", "1.6.1");
 define("WC_GATEWAY_CITCON_LOG" , "[wc-citcon]");
 
 define( 'WC_GATEWAY_CITCON_URL', untrailingslashit( plugins_url( basename( plugin_dir_path( __FILE__ ) ), basename( __FILE__ ) ) ) );
@@ -30,6 +30,8 @@ function rudr_cart_checkout_blocks_compatibility() {
                 __FILE__,
                 true // true (compatible, default) or false (not compatible)
             );
+        // Orders are only read and written through the WooCommerce order API, so HPOS is supported.
+        \Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility('custom_order_tables', __FILE__, true);
     }
 }
 
@@ -80,7 +82,8 @@ function init_woocommerce_citconpay() {
 			$this->init_form_fields();
 			$this->init_settings();
 
-			$this->token = $this->settings['token'];
+			// A token pasted with spaces or line breaks would fail every request; saved values may predate the cleanup.
+			$this->token = isset($this->settings['token']) ? self::clean_token($this->settings['token']) : '';
 			$this->mode = $this->settings['mode'];
            
             // variables
@@ -133,7 +136,25 @@ function init_woocommerce_citconpay() {
 		 * Check if this gateway is enabled and available in the user's country
 		 */
 		public function is_valid_for_use() {
-            return has_support_currency(get_option('woocommerce_currency'));
+            return has_support_currency(get_payment_currency());
+		}
+
+		/**
+		 * Save the token without any whitespace.
+		 */
+		public function validate_token_field($key, $value) {
+			return self::clean_token($this->validate_password_field($key, $value));
+		}
+
+		/**
+		 * The token without whitespace, including the invisible kinds a copy from a PDF, web page or chat app
+		 * brings along: no-break, full-width and other Unicode spaces, zero-width characters, BOM.
+		 */
+		private static function clean_token($value) {
+			$value = (string) $value;
+			$clean = preg_replace('/[\s\p{Z}\x{200B}-\x{200D}\x{2060}\x{FEFF}]+/u', '', $value);
+			// Not valid UTF-8: the /u pattern fails (null), so at least strip ASCII whitespace.
+			return $clean === null ? preg_replace('/\s+/', '', $value) : $clean;
 		}
 
 		/**
@@ -161,6 +182,28 @@ function init_woocommerce_citconpay() {
 				?>
 			</table><!--/.form-table-->
 			<?php
+			// Show/Hide button for the token, so a wrongly pasted token can be spotted. The value is already in the page.
+			?>
+			<script>
+			(function () {
+				var input = document.getElementById('woocommerce_citconpay_token');
+				if (!input) { return; }
+				var show = <?php echo wp_json_encode(__('Show', 'woocommerce')); ?>;
+				var hide = <?php echo wp_json_encode(__('Hide', 'woocommerce')); ?>;
+				var button = document.createElement('button');
+				button.type = 'button';
+				button.className = 'button';
+				button.style.marginLeft = '6px';
+				button.textContent = show;
+				button.addEventListener('click', function () {
+					var masked = input.type === 'password';
+					input.type = masked ? 'text' : 'password';
+					button.textContent = masked ? hide : show;
+				});
+				input.insertAdjacentElement('afterend', button);
+			})();
+			</script>
+			<?php
 		}
 
 		/**
@@ -184,7 +227,7 @@ function init_woocommerce_citconpay() {
 				),
 				'token' => array(
 					'title' => __('API Token', 'woocommerce'),
-					'type' => 'text',
+					'type' => 'password',
 					'description' => __('API Token', 'woocommerce'),
 					'default' => ''
 				),
@@ -236,6 +279,47 @@ function init_woocommerce_citconpay() {
             return $vendor;
         }
 
+        /**
+         * The vendor for $method if the merchant enabled it and it supports $currency, else null.
+         */
+        function get_enabled_vendor($method, $currency) {
+            if (empty($method)) {
+                return null;
+            }
+            $vendor = get_vendor_by($method);
+            if (!$vendor
+                || !isset($this->settings[$vendor->method]) || $this->settings[$vendor->method] !== 'yes'
+                || !in_array($currency, $vendor->currency, true)) {
+                return null;
+            }
+            return $vendor;
+        }
+
+        /**
+         * The gateway returns its own landing page (citconpay.com) as the payment URL;
+         * only a well-formed https URL on citconpay.com is followed.
+         */
+        function is_allowed_redirect_url($url) {
+            // Only allow well-formed https URLs on citconpay.com or its subdomains.
+            if (!is_string($url) || preg_match('/[\\\\\s\x00-\x1f\x7f]/', $url)) {
+                return false;
+            }
+            $parts = wp_parse_url($url);
+            if (!is_array($parts) || !isset($parts['scheme'], $parts['host']) || strtolower($parts['scheme']) !== 'https'
+                || isset($parts['user']) || isset($parts['pass'])) {
+                return false;
+            }
+            $host = strtolower($parts['host']);
+            if (!preg_match('/^[a-z0-9.-]+$/', $host)) {
+                return false;
+            }
+            $allowed = $host === 'citconpay.com' || substr($host, -strlen('.citconpay.com')) === '.citconpay.com';
+            if (!$allowed) {
+                $this->wc_citcon_log('[pay response] redirect host not allowed: ' . $host);
+            }
+            return $allowed;
+        }
+
 		/**
 		 *
 		 * Process payment
@@ -243,6 +327,13 @@ function init_woocommerce_citconpay() {
 		 */
 		public function process_payment( $order_id) {
 			global $woocommerce;
+
+			// Without a token the gateway can only reject the request: keep the buyer on checkout instead.
+			if ($this->token === '') {
+				$this->wc_citcon_log('[pay error] API token is not configured');
+				wc_add_notice(__('CitconPay is not configured.', 'woocommerce'), 'error');
+				return array('result' => 'failure');
+			}
 
             $vendor = $this->get_posted_vendor();
 
@@ -252,7 +343,8 @@ function init_woocommerce_citconpay() {
 
             $time_stamp = gmdate('YmdHis');
 			$orderid = $time_stamp . '-' . $order_id;
-			$currency = get_option('woocommerce_currency');
+			// Charge in the currency the order total is in, which may differ from the store default.
+			$currency = $order->get_currency();
             $factor = get_currency_unit_conversion_factor($currency);
 
 			$nhp_arg = [];
@@ -260,7 +352,8 @@ function init_woocommerce_citconpay() {
 
             $oder_total = $order->get_total();
 
-            $nhp_arg['amount'] = $oder_total * $factor;
+            // Whole minor units, as the goods list and the IPN check use.
+            $nhp_arg['amount'] = (int) round(((float) $oder_total) * $factor);
 
 			$nhp_arg['ipn_url'] = urlencode($this->notify_url);
             $result_url = urlencode($order->get_checkout_order_received_url());
@@ -275,11 +368,13 @@ function init_woocommerce_citconpay() {
 			//$nhp_arg['show_url']=$order->get_cancel_order_url();
 			$nhp_arg['reference'] = $orderid;
 
-			if ( !wp_verify_nonce('', 'woocommerce-process_checkout')
-				&& !empty($vendor)
-				&& sanitize_key($vendor) ) {
-				$nhp_arg['payment_method'] = sanitize_key($_POST['vendor']);
+			// Only a method the merchant enabled for this currency may be sent to the gateway.
+			$vendor = $this->get_enabled_vendor($vendor, $currency);
+			if (!$vendor) {
+				wc_add_notice(__('Please select a valid payment method.', 'woocommerce'), 'error');
+				return array('result' => 'failure');
 			}
+			$nhp_arg['payment_method'] = $vendor->method;
 			//$nhp_arg['terminal']=$this->terminal;
 			$nhp_arg['note'] = $order_id;
 			$nhp_arg['allow_duplicates'] = 'yes';
@@ -292,8 +387,7 @@ function init_woocommerce_citconpay() {
 			];
 			$nhp_arg['ext'] = urlencode(json_encode($ext_arg));
 
-            $vendor = get_vendor_by($vendor);
-            if (isset($vendor) && isset($vendor->processPaymentBody)) {
+            if (isset($vendor->processPaymentBody)) {
                 $handleParams = $vendor->processPaymentBody;
                 $nhp_arg = $handleParams($nhp_arg, $order, $this->settings);
             }
@@ -304,38 +398,37 @@ function init_woocommerce_citconpay() {
 			}
 			$post_values = rtrim($post_values, '& ');
 
-			$this->wc_citcon_log('[pay request] '.$post_values);
+			// The request body carries the buyer's billing address, email and phone: log only the summary.
+			$this->wc_citcon_log(sprintf('[pay request] reference=%s amount=%s currency=%s payment_method=%s',
+				$orderid, $nhp_arg['amount'], $currency, $nhp_arg['payment_method']));
 
 
 			$response = wp_remote_post($this->gateway_url_payment, array(
 				'body' => $post_values,
 				'method' => 'POST',
+				'timeout' => 60, // the WordPress default of 5s is shorter than the gateway can take
 				'headers' => array('Content-Type' => 'application/x-www-form-urlencoded', 'Authorization' => 'Bearer ' . $this->token),
-				'sslverify' => false
 			));
 
             if (!is_wp_error($response)) {
 				$resp = $response['body'];
 				$result = json_decode($resp);
 				$this->wc_citcon_log('[pay response] '.json_encode($resp));
-				$redirect = wc_get_cart_url();
 				$successResult = 'success';
-				if ($result->{'result'} == $successResult) {
-					$redirect = $result->{'url'};
-				} else {
-					wc_add_notice(__('Error has occurred', 'woocommerce'), apply_filters('woocommerce_cart_updated_notice_type', 'error'));
+				if (is_object($result) && isset($result->result) && $result->result === $successResult
+					&& isset($result->url) && $this->is_allowed_redirect_url($result->url)) {
+					return array(
+						'result' => 'success',
+						'redirect' => $result->url
+					);
 				}
-				return array(
-					'result' => 'success',
-					'redirect' => $redirect
-				);
+				// 'failure' keeps the buyer on the checkout page with the error; the Blocks checkout shows nothing otherwise.
+				wc_add_notice(__('Error has occurred', 'woocommerce'), 'error');
+				return array('result' => 'failure');
             } else {
                 $this->wc_citcon_log('[pay error] '. $response->get_error_message());
-                if ( is_callable( array( $woocommerce, 'add_error' ) ) ) {
-                    $woocommerce->add_error(__('Gateway Error.', 'woocommerce'));
-                } else {
-                    wc_add_notice( __('Gateway Error.', 'woocommerce') );
-                }
+                wc_add_notice(__('Gateway Error.', 'woocommerce'), 'error');
+                return array('result' => 'failure');
 			}
 		}
 
@@ -345,7 +438,8 @@ function init_woocommerce_citconpay() {
          * @return bool
          */
         public function is_available() {
-            return $this->enabled === "yes";
+            // Hide the gateway when no enabled method supports the current currency, rather than show an empty choice.
+            return $this->enabled === "yes" && !empty(get_selected_vendor_list($this->settings));
         }
 
 		/**
@@ -371,12 +465,13 @@ function init_woocommerce_citconpay() {
                             foreach (get_vendor_list() as $key => $value) {
                                 $method = $value -> method;
                                 $title = $value -> title;
-                                $currency = get_option('woocommerce_currency');
+                                $currency = get_payment_currency();
                                 $icon = $value -> icon;
                                 $icons = $value -> icons;
                                 $icon_height = $value -> icon_height;
 
-                                if (strcmp($this->settings[$method],'yes')==0 && in_array($currency, $value -> currency)) { ?>
+                                // Raw settings, as get_enabled_vendor() checks: get_option() would fall back to the field default 'yes'.
+                                if (isset($this->settings[$method]) && $this->settings[$method] === 'yes' && in_array($currency, $value -> currency)) { ?>
                                     <li class="wc_payment_method">
                                         <div style="display: flex; align-items: center;">
                                             <input id="citconpay_pay_method_<?php echo $method; ?>" 
@@ -385,7 +480,7 @@ function init_woocommerce_citconpay() {
                                                     value="<?php echo $method; ?>"
                                                     data-order_button_text="" 
                                                     type="radio" required 
-                                                <?php if (strcmp($this->settings['selectedMethod'],$method)==0) { ?>
+                                                <?php if ($this->get_option('selectedMethod') === $method) { ?>
                                                     checked="checked"
                                                 <?php } ?>
                                                 >
@@ -432,84 +527,194 @@ function init_woocommerce_citconpay() {
 		}
 
         function check_ipn_response() {
-            global $woocommerce;
 			@ob_clean();
             if ( !isset($_SERVER['REQUEST_METHOD']) || $_SERVER['REQUEST_METHOD'] != 'POST' ) {
                 wp_die('Invalid request method.');
             }
 
-            // if ( !isset($_SERVER['CONTENT_TYPE']) || strpos($_SERVER['CONTENT_TYPE'], 'application/json') === false ) {
-            //     wp_die('Invalid content type.');
-            // }
+            // The gateway posts form fields; a JSON body is still accepted as 1.6.0 did.
+            $json_data = json_decode(file_get_contents('php://input'), true);
+            $request_data = (is_array($json_data) && !empty($json_data)) ? $json_data : wp_unslash($_POST);
 
-            // Read the raw POST data
-            if ( !function_exists('file_get_contents') ) {
-                wp_die('file_get_contents function is not available.');
+            // The notification is read only after its signature is verified.
+            $data = $this->get_verified_ipn_data($request_data);
+            if ($data === false) {
+                $this->wc_citcon_log('[ipn] rejected: invalid signature');
+                wp_die('Invalid signature.');
             }
 
-            $json_data = json_decode(file_get_contents('php://input'), true);
-            $request_data = !empty($json_data) ? $json_data : $_REQUEST;
+            $transaction_id = $data['id'];
+            $status = $data['notify_status'];
+            $amount = $data['amount'];
+            $currency = strtoupper($data['currency']);
 
-            $this->wc_citcon_log('[ipn request data] ' . print_r($request_data, true));
-            $this->wc_citcon_log('[ipn request headers] ' . print_r(getallheaders(), true));
+            $this->wc_citcon_log(sprintf('[ipn] reference=%s id=%s status=%s amount=%s currency=%s',
+                $data['reference'], $transaction_id, $status, $amount, $currency));
 
-			// $this->wc_citcon_log('[ipn notification] '.json_encode($request_data));
-
-            $transaction_id = $request_data['id'];
-            $reference = $request_data['reference'];
-            $status = $request_data['notify_status'];
-            $amount = $request_data['amount'];
-            $currency = $request_data['currency'];
-
-            $order_ids = explode('-', $reference);
-			$wc_order = new WC_Order(absint($order_ids[1]));
-			if (!$this->validateSignature($request_data)) {
-				wp_die('Invalid signature.');
-			}
-
-            $factor = get_currency_unit_conversion_factor($currency);
-
-            if ($status == 'success') {
-				$wc_order->payment_complete($transaction_id); // This will ensure stock reductions are made, and the status is changed to the correct value.
-				$wc_order->add_order_note(
-                    sprintf( __( 'A payment of $%1$s %2$s was processed on CitconPay.', 'woocommerce' )
-                     , number_format($amount / $factor, 2, '.', '')
-                     , $currency )
-                    );
-
-				// $woocommerce->cart->empty_cart();
-				//wp_redirect( $this->get_return_url( $wc_order ) ); //no need to redirect because it is async notification
-
+            // reference = gmdate('YmdHis') . '-' . order id, see process_payment().
+            $wc_order = null;
+            if (preg_match('/^\d{14}-(\d+)$/', $data['reference'], $matches)) {
+                $wc_order = wc_get_order(absint($matches[1]));
+            }
+            if (!$wc_order) {
+                $this->wc_citcon_log('[ipn] ignored: no matching order');
                 exit;
-            } 
+            }
 
-            // If we reach here, the payment was not successful
-            // $wc_order->update_status('failed', __('Payment failed on CitconPay.', 'woocommerce'));
+            if ($status !== 'success') {
+                wp_die('Payment failed. Please try again.');
+            }
 
-            wp_die('Payment failed. Please try again.');
+            // A duplicate notification for a transaction already on the order is ignored first, so it never adds a second note.
+            if ($this->is_known_transaction($wc_order, $transaction_id)) {
+                $this->wc_citcon_log('[ipn] ignored: transaction already recorded on order ' . $wc_order->get_id());
+                exit;
+            }
 
+            // Signed, for an existing order, but the order is not waiting for this money: keep it on record for the
+            // merchant to review or refund, never drop it. Cancelled (stock released), or switched to another gateway
+            // and still unpaid: on hold. Already paid, by us or the other gateway, or refunded: note only, the status
+            // stays as it is.
+            $unexpected = $this->get_unexpected_payment_reason($wc_order);
+            if ($unexpected !== '') {
+                $hold = $wc_order->has_status('cancelled')
+                    || ($wc_order->get_payment_method() !== $this->id && $wc_order->needs_payment());
+                $this->record_payment($wc_order, $transaction_id, sprintf(
+                    __('CitconPay payment of %1$s %2$s received %3$s. Transaction ID: %4$s. Please check whether the order was already paid and check stock before fulfilling, or refund.', 'woocommerce'),
+                    number_format((float) $amount / get_currency_unit_conversion_factor($currency), 2, '.', ''), $currency, $unexpected, $transaction_id
+                ), $hold);
+                $this->wc_citcon_log('[ipn] unexpected payment, order ' . $wc_order->get_id() . ($hold ? ' put on hold' : ' noted'));
+                exit;
+            }
+
+            $factor = get_currency_unit_conversion_factor($wc_order->get_currency());
+            $expected_amount = (int) round(((float) $wc_order->get_total()) * $factor);
+            if (!ctype_digit($amount) || (int) $amount !== $expected_amount
+                || $currency !== strtoupper($wc_order->get_currency())) {
+                $this->record_payment($wc_order, $transaction_id, sprintf(
+                    __('CitconPay notification does not match the order total: received %1$s %2$s, expected %3$s %4$s. Transaction ID: %5$s. Please check the payment before fulfilling.', 'woocommerce'),
+                    $amount, $currency, $expected_amount, strtoupper($wc_order->get_currency()), $transaction_id
+                ), true);
+                $this->wc_citcon_log('[ipn] amount/currency mismatch, order ' . $wc_order->get_id() . ' put on hold');
+                exit;
+            }
+
+            $wc_order->payment_complete($transaction_id); // This will ensure stock reductions are made, and the status is changed to the correct value.
+            $wc_order->add_order_note(
+                sprintf( __( 'A payment of $%1$s %2$s was processed on CitconPay.', 'woocommerce' )
+                 , number_format($amount / $factor, 2, '.', '')
+                 , $currency )
+                );
+
+            exit;
         }
 
-        protected function validateSignature($request_data) {
-            $fields = $request_data['fields'];
-            $sign = $request_data['sign'];
-			$data['fields'] = $fields;
-			$tok = strtok($fields, ',');
-			while (false !== $tok) {
-				if (isset($request_data[$tok])) {
-					$data[$tok] = sanitize_text_field($request_data[$tok]);
-				}
-				$tok = strtok(',');
-			}
-			ksort($data);
-			$flat_reply = '';
-			foreach ($data as $key => $value) {
-				$flat_reply = $flat_reply . "$key=$value&";
-			}
-			$flat_reply = $flat_reply . "token={$this->token}";
-			$signature = md5($flat_reply);
-			return ( $signature == $sign );
-		}
+        /** Every CitconPay transaction ID the order has seen, besides its current one (see record_payment()). */
+        const TRANSACTION_META_KEY = '_citconpay_transaction_id';
+
+        private function has_transaction_meta($wc_order, $transaction_id) {
+            foreach ($wc_order->get_meta(self::TRANSACTION_META_KEY, false) as $meta) {
+                if ($meta->value === $transaction_id) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** True if this transaction ID is already on the order, as its current one or one recorded earlier. */
+        private function is_known_transaction($wc_order, $transaction_id) {
+            if ($transaction_id === '') {
+                return false;
+            }
+            return $transaction_id === (string) $wc_order->get_transaction_id() || $this->has_transaction_meta($wc_order, $transaction_id);
+        }
+
+        /** Why the order is not expecting a payment now, for the order note; '' when it is. */
+        private function get_unexpected_payment_reason($wc_order) {
+            if ($wc_order->has_status('cancelled')) {
+                return __('after the order was cancelled', 'woocommerce');
+            }
+            if ($wc_order->get_payment_method() !== $this->id) {
+                return sprintf(__('after the order was switched to another payment method (%s)', 'woocommerce'),
+                    $wc_order->get_payment_method_title() ? $wc_order->get_payment_method_title() : $wc_order->get_payment_method());
+            }
+            // On hold with no payment recorded: still waiting for its payment.
+            $unpaid_on_hold = $wc_order->has_status('on-hold') && (string) $wc_order->get_transaction_id() === ''
+                && !$wc_order->get_meta(self::TRANSACTION_META_KEY, false);
+            if (!$wc_order->needs_payment() && !$unpaid_on_hold) {
+                return sprintf(__('while the order was already %1$s (transaction ID on the order: %2$s)', 'woocommerce'),
+                    wc_get_order_status_name($wc_order->get_status()),
+                    $wc_order->get_transaction_id() ? $wc_order->get_transaction_id() : '-');
+            }
+            return '';
+        }
+
+        /**
+         * Keep $transaction_id in the order meta, so a duplicate notification is recognised, and add $note; with $hold the order
+         * also goes on hold. It becomes the order's transaction only on a CitconPay order that has none yet: an
+         * existing one (our first payment, or another gateway's) stays, so a WooCommerce refund goes where it did.
+         */
+        private function record_payment($wc_order, $transaction_id, $note, $hold) {
+            $wc_order->add_meta_data(self::TRANSACTION_META_KEY, $transaction_id);
+            if ($wc_order->get_payment_method() === $this->id && (string) $wc_order->get_transaction_id() === '') {
+                $wc_order->set_transaction_id($transaction_id);
+            }
+            $wc_order->save();
+            // Always its own note: update_status() drops the note when the status does not change (e.g. a BACS
+            // order that is already on hold).
+            $wc_order->add_order_note($note);
+            if ($hold && !$wc_order->has_status('on-hold')) {
+                $wc_order->update_status('on-hold');
+            }
+        }
+
+        /**
+         * Signed IPN fields that the handler acts on. The gateway sends
+         * fields=id,amount,notify_status,currency,time,reference,notify_id.
+         */
+        const IPN_REQUIRED_FIELDS = array('id', 'amount', 'currency', 'notify_status', 'reference');
+
+        /**
+         * Check the IPN signature. Returns the signed fields as strings, or false.
+         */
+        protected function get_verified_ipn_data($request_data) {
+            if (empty($this->token) || !is_array($request_data)) {
+                return false;
+            }
+            $fields = isset($request_data['fields']) ? $request_data['fields'] : null;
+            $sign = isset($request_data['sign']) ? $request_data['sign'] : null;
+            // Reject malformed requests.
+            if (!is_string($fields) || $fields === '' || !is_string($sign) || $sign === '') {
+                return false;
+            }
+
+            $names = array_values(array_filter(explode(',', $fields), 'strlen'));
+            foreach (self::IPN_REQUIRED_FIELDS as $required) {
+                if (!in_array($required, $names, true)) {
+                    return false;
+                }
+            }
+
+            $data = array('fields' => $fields);
+            foreach ($names as $name) {
+                if (!isset($request_data[$name]) || !(is_string($request_data[$name]) || is_int($request_data[$name]))) {
+                    return false;
+                }
+                $data[$name] = (string) $request_data[$name];
+            }
+            ksort($data);
+            $flat_reply = '';
+            foreach ($data as $key => $value) {
+                $flat_reply = $flat_reply . "$key=$value&";
+            }
+            $flat_reply = $flat_reply . "token={$this->token}";
+
+            if (!hash_equals(md5($flat_reply), strtolower($sign))) {
+                return false;
+            }
+            unset($data['fields']);
+            return $data;
+        }
 
 		/**
 		 * Can the order be refunded
@@ -542,7 +747,7 @@ function init_woocommerce_citconpay() {
             $factor = get_currency_unit_conversion_factor($currency);
 
 			$request = array(
-				'amount' => $amount * $factor,
+				'amount' => (int) round(((float) $amount) * $factor),
 				'currency' => $order->get_currency(),
 				'transaction_id' => $order->get_transaction_id(),
 				'reason' => isset($reason) ? $reason: 'No reason was given.', // ppcp will not success if empty reason
@@ -554,16 +759,18 @@ function init_woocommerce_citconpay() {
 			$result = wp_remote_post($this->gateway_url_refund, array(
 				'body' => $post_values,
 				'method' => 'POST',
+				// A card refund can take longer than the WordPress default of 5s; timing out would leave a
+				// completed refund unrecorded in WooCommerce and invite a second refund.
+				'timeout' => 60,
 				'headers' => array('Content-Type' => 'application/x-www-form-urlencoded', 'Authorization' => 'Bearer ' . $this->token),
-				'sslverify' => false
 			));
 
 			if (is_wp_error($result)) {
 				return new \WP_Error('error', $result->get_error_message());
 			}
-			$this->wc_citcon_log('[refund response] '.json_encode($result));
+			$this->wc_citcon_log('[refund response] '.wp_remote_retrieve_body($result));
 			$result = json_decode($result['body']);
-			switch (strtolower($result->status)) {
+			switch (is_object($result) && isset($result->status) ? strtolower($result->status) : '') {
 				case 'success':
 					$order->add_order_note(
 					/* translators: 1: Refund amount, 2: Refund ID */
