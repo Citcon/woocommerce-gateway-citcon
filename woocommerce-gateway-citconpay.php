@@ -638,7 +638,10 @@ function init_woocommerce_citconpay() {
                 return sprintf(__('after the order was switched to another payment method (%s)', 'woocommerce'),
                     $wc_order->get_payment_method_title() ? $wc_order->get_payment_method_title() : $wc_order->get_payment_method());
             }
-            if (!$wc_order->needs_payment()) {
+            // On hold with no payment recorded: still waiting for its payment.
+            $unpaid_on_hold = $wc_order->has_status('on-hold') && (string) $wc_order->get_transaction_id() === ''
+                && !$wc_order->get_meta(self::TRANSACTION_META_KEY, false);
+            if (!$wc_order->needs_payment() && !$unpaid_on_hold) {
                 return sprintf(__('while the order was already %1$s (transaction ID on the order: %2$s)', 'woocommerce'),
                     wc_get_order_status_name($wc_order->get_status()),
                     $wc_order->get_transaction_id() ? $wc_order->get_transaction_id() : '-');
