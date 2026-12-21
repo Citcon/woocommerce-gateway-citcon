@@ -10,6 +10,7 @@
 * Show payment errors on the checkout page instead of returning to the cart
 * Longer gateway timeout, so slow refunds are no longer reported as failed
 * Keep the billing/shipping state for countries without a state list (e.g. UK)
+* Order notes show amounts with the currency's decimals (e.g. no decimals for JPY)
 * Declare HPOS compatibility; fix PHP warnings
 
 = 2025-07-15 v1.6.0 =

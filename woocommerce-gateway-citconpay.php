@@ -581,7 +581,7 @@ function init_woocommerce_citconpay() {
                     || ($wc_order->get_payment_method() !== $this->id && $wc_order->needs_payment());
                 $this->record_payment($wc_order, $transaction_id, sprintf(
                     __('CitconPay payment of %1$s %2$s received %3$s. Transaction ID: %4$s. Please check whether the order was already paid and check stock before fulfilling, or refund.', 'woocommerce'),
-                    number_format((float) $amount / get_currency_unit_conversion_factor($currency), 2, '.', ''), $currency, $unexpected, $transaction_id
+                    $this->format_note_amount($amount, $currency), $currency, $unexpected, $transaction_id
                 ), $hold);
                 $this->wc_citcon_log('[ipn] unexpected payment, order ' . $wc_order->get_id() . ($hold ? ' put on hold' : ' noted'));
                 exit;
@@ -593,7 +593,8 @@ function init_woocommerce_citconpay() {
                 || $currency !== strtoupper($wc_order->get_currency())) {
                 $this->record_payment($wc_order, $transaction_id, sprintf(
                     __('CitconPay notification does not match the order total: received %1$s %2$s, expected %3$s %4$s. Transaction ID: %5$s. Please check the payment before fulfilling.', 'woocommerce'),
-                    $amount, $currency, $expected_amount, strtoupper($wc_order->get_currency()), $transaction_id
+                    $this->format_note_amount($amount, $currency), $currency,
+                    $this->format_note_amount((string) $expected_amount, strtoupper($wc_order->get_currency())), strtoupper($wc_order->get_currency()), $transaction_id
                 ), true);
                 $this->wc_citcon_log('[ipn] amount/currency mismatch, order ' . $wc_order->get_id() . ' put on hold');
                 exit;
@@ -601,12 +602,24 @@ function init_woocommerce_citconpay() {
 
             $wc_order->payment_complete($transaction_id); // This will ensure stock reductions are made, and the status is changed to the correct value.
             $wc_order->add_order_note(
-                sprintf( __( 'A payment of $%1$s %2$s was processed on CitconPay.', 'woocommerce' )
-                 , number_format($amount / $factor, 2, '.', '')
+                sprintf( __( 'A payment of %1$s %2$s was processed on CitconPay.', 'woocommerce' )
+                 , $this->format_note_amount($amount, $currency)
                  , $currency )
                 );
 
             exit;
+        }
+
+        /**
+         * An amount in minor units (as sent to and from the gateway) for an order note, with the currency's
+         * decimals: 94002 JPY -> 94002, 1234 USD -> 12.34. Anything else is shown as it was received.
+         */
+        private function format_note_amount($minor, $currency) {
+            if (!ctype_digit((string) $minor)) {
+                return (string) $minor;
+            }
+            $factor = get_currency_unit_conversion_factor($currency);
+            return number_format((int) $minor / $factor, (int) round(log10($factor)), '.', '');
         }
 
         /** Every CitconPay transaction ID the order has seen, besides its current one (see record_payment()). */
