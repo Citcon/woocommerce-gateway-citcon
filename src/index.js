@@ -121,7 +121,14 @@ const CitconPayBlock = (props) => {
       };
     });
     return () => unsubscribe && unsubscribe();
-  }, [selectedVendor, eventRegistration, emitResponse]);
+    // WooCommerce passes new eventRegistration/emitResponse objects on every render: depending on them
+    // re-registers in an endless render loop, which keeps other checkout blocks from loading.
+  }, [
+    selectedVendor,
+    eventRegistration?.onPaymentSetup,
+    emitResponse?.responseTypes?.SUCCESS,
+    emitResponse?.responseTypes?.ERROR,
+  ]);
 
   return (
     <CitconPayContent
