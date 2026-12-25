@@ -6,7 +6,11 @@ import { __ } from '@wordpress/i18n';
 
 const name = 'citconpay';
 const settings = getSetting( `${ name }_data`, {} );
-const DEFAULT_VENDOR = settings.selectedMethod;
+// The saved default may be disabled, or not offered in this currency: preselect it only when it is listed,
+// otherwise the buyer sees nothing selected but the order is still sent with it and refused by the server.
+const DEFAULT_VENDOR = ( settings.vendors || [] ).some( ( v ) => v.method === settings.selectedMethod )
+  ? settings.selectedMethod
+  : '';
 
 const CitconPayContent = ({ selectedVendor, onChange }) => (
   <div className="wc-citconpay">
@@ -138,8 +142,4 @@ registerPaymentMethod({
   supports: {
     features: ['products'],
   },
-
-  getPaymentData: () => CitconPayBlock.getPaymentData(),
-
-
 });

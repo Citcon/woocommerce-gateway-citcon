@@ -1,5 +1,18 @@
 *** CitconPay Gateway for WooCommerce Changelog ***
 
+= 2026-12-25 v1.6.1 =
+* Improved handling of payment notifications and order status updates; improved checkout payment method selection and API token input handling
+* Recommended update for all merchants
+* Charge in the order currency; amounts are rounded to the currency's minor unit
+* Fix card payments failing for some product prices
+* Fix payments failing when the order has a negative fee (discount)
+* Hide CitconPay when no enabled method supports the shopper's currency (multi-currency stores)
+* Show payment errors on the checkout page instead of returning to the cart
+* Longer gateway timeout, so slow refunds are no longer reported as failed
+* Keep the billing/shipping state for countries without a state list (e.g. UK)
+* Order notes show amounts with the currency's decimals (e.g. no decimals for JPY)
+* Declare HPOS compatibility; fix PHP warnings
+
 = 2025-07-15 v1.6.0 =
 * Add paypal card payment method
 
